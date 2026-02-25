@@ -13,6 +13,7 @@
 #include "ossm/play_controls/play_controls.h"
 #include "ossm/simple_penetration/simple_penetration.h"
 #include "ossm/state/calibration.h"
+#include "services/communication/queue.h"
 #include "ossm/state/session.h"
 #include "ossm/state/settings.h"
 #include "ossm/stroke_engine/stroke_engine.h"
@@ -38,6 +39,10 @@ void ossmDrawPlayControls() {
 }
 
 void ossmStartStreaming() {
+    // Flush stale waypoints from a previous streaming session
+    if (streamQueue != nullptr) {
+        xQueueReset(streamQueue);
+    }
     simple_penetration::startStreaming();
 }
 

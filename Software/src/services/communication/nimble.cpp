@@ -95,17 +95,16 @@ class FTSCallbacks : public NimBLECharacteristicCallbacks {
         // position: uint8 (0-180)
         // time: uint16 big-endian (MSB first)
         if (value.length() >= 3) {
-            uint8_t position = static_cast<uint8_t>(value[0]);
+            uint8_t rawPosition = static_cast<uint8_t>(value[0]);
             uint16_t time = (static_cast<uint8_t>(value[1]) << 8) |
                             static_cast<uint8_t>(value[2]);
 
-            ESP_LOGI("NIMBLE", "FTS Command - Position: %d, Time: %d ms",
+            // Convert uint8 0-180 to normalized float 0.0-1.0
+            float position = static_cast<float>(rawPosition) / 180.0f;
+            enqueueStreamWaypoint(position, time);
+
+            ESP_LOGD("NIMBLE", "FTS -> queue: pos=%.3f, time=%dms",
                      position, time);
-
-            lastPositionTime = targetPositionTime;
-            targetPositionTime = {position, time};
-            markTargetUpdated();  // Signal that new data arrived
-
         } else {
             ESP_LOGW("NIMBLE", "FTS write - Invalid data length: %d bytes",
                      value.length());
@@ -280,6 +279,9 @@ void nimbleLoop(void* pvParameters) {
 }
 
 void initNimble() {
+    // Initialize streaming queue before BLE starts accepting connections
+    initStreamQueue();
+
     /** Initialize NimBLE and set the device name */
     NimBLEDevice::init("OSSM");
 

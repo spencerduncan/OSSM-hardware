@@ -92,15 +92,12 @@ void OSSM::ble_click(String commandString) {
             settings.pattern = static_cast<StrokePatterns>(command.value % 7);
             break;
         case Commands::streamPosition:
-            // Scale position from 0-100 to 0-180 (internal format)
-            // and update streaming target
-            lastPositionTime = targetPositionTime;
-            targetPositionTime = {
-                static_cast<uint8_t>((command.value * 180) / 100),
-                static_cast<uint16_t>(command.time)};
-            markTargetUpdated();
-            ESP_LOGD("OSSM", "Stream: pos=%d, time=%d", command.value,
-                     command.time);
+            // Scale position from 0-100 to normalized 0.0-1.0
+            enqueueStreamWaypoint(
+                static_cast<float>(command.value) / 100.0f,
+                static_cast<uint16_t>(command.time));
+            ESP_LOGD("OSSM", "Stream -> queue: pos=%.2f, time=%d",
+                     command.value / 100.0f, command.time);
             break;
         case Commands::setWifi:
         case Commands::ignore:

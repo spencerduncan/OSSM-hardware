@@ -118,77 +118,239 @@ void startSimplePenetration() {
                             Tasks::operationTaskCore);
 }
 
+// Streaming state machine for gap handling
+enum class StreamState {
+    WAITING,      // No waypoints received yet; motor idle at home
+    RUNNING,      // Actively interpolating between waypoints
+    GAP_DECEL,    // Gap detected; decelerating to stop
+    GAP_STOPPED   // Fully stopped, waiting for new waypoints
+};
+
+// Streaming timing constants
+static constexpr uint32_t STREAM_TICK_MS = 5;          // 200Hz interpolation
+static constexpr uint32_t STREAM_GAP_TIMEOUT_MS = 500;  // Time before gap decel
+static constexpr uint32_t STREAM_DECEL_TIME_MS = 300;   // Deceleration duration
+static constexpr uint32_t STREAM_STALE_MS = 2000;       // Discard waypoints older than this
+
+// Calculate stepper speed using trapezoidal-profile-aware math.
+// Adapts the speed multiplier based on whether the move is short
+// (triangle profile) or long (mostly constant velocity).
+static void updateStepperSpeed(float distSteps, float timeSeconds,
+                               float maxSpeed, float maxAccel) {
+    if (timeSeconds < 0.01f || distSteps < 1.0f) {
+        stepper->setSpeedInHz(static_cast<uint32_t>(maxSpeed));
+        stepper->applySpeedAcceleration();
+        return;
+    }
+
+    float avgSpeed = distSteps / timeSeconds;
+
+    // Time the motor spends accelerating to avgSpeed
+    float accelTime = avgSpeed / maxAccel;
+
+    // Fraction of total time spent in accel + decel phases
+    float accelFraction = (2.0f * accelTime) / timeSeconds;
+
+    float multiplier;
+    if (accelFraction < 0.1f) {
+        // Nearly all constant velocity — minimal correction needed
+        multiplier = 1.05f;
+    } else if (accelFraction < 0.5f) {
+        // Trapezoidal profile — scale with accel fraction
+        multiplier = 1.0f + accelFraction;
+    } else {
+        // Triangle profile — never reaches cruise speed
+        multiplier = 2.0f;
+    }
+
+    float requiredSpeed = constrain(avgSpeed * multiplier, 100.0f, maxSpeed);
+    stepper->setSpeedInHz(static_cast<uint32_t>(requiredSpeed));
+    stepper->applySpeedAcceleration();
+}
+
 static void startStreamingTask(void *pvParameters) {
     auto isInCorrectState = []() {
         return stateMachine->is("streaming"_s) ||
                stateMachine->is("streaming.preflight"_s) ||
                stateMachine->is("streaming.idle"_s);
     };
+
     // Reset to home position
     stepper->moveTo(0, true);
     vTaskDelay(pdMS_TO_TICKS(1000));
 
-    // Motion state
-    float currentPosition = 0;
-    float targetPosition = 0.0f;
+    // Physical limits (in steps)
+    const float maxSpeed =
+        Config::Driver::maxSpeedMmPerSecond * (1_mm);
+    const float maxAccel =
+        Config::Driver::maxAcceleration * (1_mm);
+    const float strokeSteps = calibration.measuredStrokeSteps;
 
-    // Set initial max speed and acceleration
-    stepper->setSpeedInHz((1_mm) * Config::Driver::maxSpeedMmPerSecond);
-    stepper->setAcceleration((1_mm) * Config::Driver::maxAcceleration);
+    stepper->setSpeedInHz(static_cast<uint32_t>(maxSpeed));
+    stepper->setAcceleration(static_cast<uint32_t>(maxAccel));
+
+    // Segment state: current motion segment being interpolated
+    float segmentStartPos = 0.0f;   // Normalized 0.0-1.0
+    float segmentEndPos = 0.0f;     // Normalized 0.0-1.0
+    uint32_t segmentStartTime = 0;  // millis() when segment started
+    uint32_t segmentDeadline = 0;   // millis() when segment should finish
+    bool hasActiveSegment = false;
+
+    // Current interpolated position (normalized 0.0-1.0)
+    float currentPos = 0.0f;
+
+    // Gap handling state
+    StreamState state = StreamState::WAITING;
+    uint32_t lastWaypointTime = millis();
+    uint32_t gapStartTime = 0;
 
     while (isInCorrectState()) {
-        // Wait for new command from BLE
-        if (!consumeTargetUpdate()) {
-            vTaskDelay(1);
-            continue;
+        uint32_t now = millis();
+
+        // ---- Try to start a new segment if we don't have one ----
+        if (!hasActiveSegment && streamQueue != nullptr) {
+            StreamWaypoint wp;
+            while (xQueueReceive(streamQueue, &wp, 0) == pdTRUE) {
+                lastWaypointTime = now;
+
+                // Discard stale waypoints (network backlog)
+                if ((now - wp.receivedAt) > STREAM_STALE_MS) {
+                    ESP_LOGW("Streaming", "Discarded stale waypoint (age=%lums)",
+                             now - wp.receivedAt);
+                    continue;
+                }
+
+                // Found a valid waypoint — create a new segment
+                segmentStartPos = currentPos;
+                segmentEndPos = wp.position;
+                segmentStartTime = now;
+
+                // Deadline = when it was received + its duration.
+                // This accounts for time already spent in the queue.
+                uint32_t deadline = wp.receivedAt + wp.durationMs;
+                // Ensure at least 10ms of travel time remaining
+                if (deadline <= now + 10) {
+                    deadline = now + 10;
+                }
+                segmentDeadline = deadline;
+                hasActiveSegment = true;
+
+                // Calculate and set speed for this segment
+                float distSteps =
+                    fabsf(segmentEndPos - segmentStartPos) * strokeSteps;
+                float timeS = (segmentDeadline - segmentStartTime) / 1000.0f;
+                updateStepperSpeed(distSteps, timeS, maxSpeed, maxAccel);
+
+                // Transition to RUNNING if we were in a gap state
+                if (state != StreamState::RUNNING) {
+                    state = StreamState::RUNNING;
+                    ESP_LOGI("Streaming", "Motion started/resumed");
+                }
+
+                break;  // Got a segment, stop draining
+            }
         }
 
-        // Calculate target position from FTS position (0-180)
-        // FTS: 0 = retracted, 180 = extended
-        // Stepper: 0 = home (retracted), negative = extended
-        targetPosition =
-            -(static_cast<float>(targetPositionTime.position) / 180.0f) *
-            calibration.measuredStrokeSteps;
+        // ---- State machine ----
+        switch (state) {
+            case StreamState::WAITING:
+                // Idle at home, waiting for first waypoint
+                vTaskDelay(pdMS_TO_TICKS(STREAM_TICK_MS));
+                continue;
 
-        currentPosition = static_cast<float>(stepper->getCurrentPosition());
+            case StreamState::RUNNING: {
+                if (hasActiveSegment) {
+                    // Interpolate within the current segment
+                    uint32_t segmentDuration =
+                        segmentDeadline - segmentStartTime;
+                    uint32_t elapsed = now - segmentStartTime;
+                    float progress = (segmentDuration > 0)
+                        ? constrain(static_cast<float>(elapsed) /
+                                    static_cast<float>(segmentDuration),
+                                    0.0f, 1.0f)
+                        : 1.0f;
 
-        // Calculate distance to travel (in steps)
-        float distance = abs(targetPosition - currentPosition);
+                    // Linear interpolation between start and end
+                    currentPos = segmentStartPos +
+                                 (segmentEndPos - segmentStartPos) * progress;
 
-        // Time to reach target (in seconds)
-        float timeSeconds = targetPositionTime.inTime / 1000.0f;
+                    // Convert normalized position to stepper steps
+                    // 0.0 = retracted (home), 1.0 = fully extended (negative)
+                    int32_t stepperTarget =
+                        -static_cast<int32_t>(currentPos * strokeSteps);
+                    stepper->moveTo(stepperTarget, false);
 
-        float maxSpeed = Config::Driver::maxSpeedMmPerSecond * (1_mm);
-        float maxAccel = Config::Driver::maxAcceleration * (1_mm);
+                    // Segment complete?
+                    if (progress >= 1.0f) {
+                        currentPos = segmentEndPos;
+                        hasActiveSegment = false;
+                        // Don't delay — immediately try to pop next segment
+                        continue;
+                    }
+                } else {
+                    // No active segment and no new waypoints available
+                    uint32_t timeSinceData = now - lastWaypointTime;
+                    if (timeSinceData > STREAM_GAP_TIMEOUT_MS) {
+                        state = StreamState::GAP_DECEL;
+                        gapStartTime = now;
+                        ESP_LOGW("Streaming",
+                                 "Gap detected (%lums since last data), "
+                                 "decelerating",
+                                 timeSinceData);
+                        continue;
+                    }
+                    // Brief gap — hold current position, wait for more data
+                }
+                break;
+            }
 
-        // Always use maximum acceleration for responsive motion
-        stepper->setAcceleration(maxAccel);
+            case StreamState::GAP_DECEL: {
+                uint32_t elapsed = now - gapStartTime;
 
-        // Calculate required speed to reach target in given time
-        if (timeSeconds > 0.01f && distance > 1.0f) {
-            // v = d / t (basic kinematics for constant velocity)
-            // Use 1.5x to account for accel/decel phases eating into travel
-            // time
-            float requiredSpeed = (distance / timeSeconds) * 1.5f;
+                // Check if new data arrived during deceleration
+                if (hasActiveSegment) {
+                    // New segment was loaded at top of loop
+                    state = StreamState::RUNNING;
+                    ESP_LOGI("Streaming", "Data resumed during deceleration");
+                    continue;
+                }
 
-            // Clamp to safe limits
-            requiredSpeed = constrain(requiredSpeed, 100.0f, maxSpeed);
+                if (elapsed >= STREAM_DECEL_TIME_MS) {
+                    stepper->stopMove();
+                    state = StreamState::GAP_STOPPED;
+                    ESP_LOGI("Streaming", "Gap deceleration complete, stopped");
+                } else {
+                    // Ramp speed down linearly over the decel period
+                    float decelProgress =
+                        static_cast<float>(elapsed) / STREAM_DECEL_TIME_MS;
+                    float speed = maxSpeed * (1.0f - decelProgress);
+                    speed = fmaxf(speed, 10.0f);
+                    stepper->setSpeedInHz(static_cast<uint32_t>(speed));
+                    stepper->applySpeedAcceleration();
+                }
+                break;
+            }
 
-            ESP_LOGI("Streaming",
-                     "Pos: %d -> %.0f, Dist: %.0f, Time: %.3fs, Speed: %.0f",
-                     targetPositionTime.position, targetPosition, distance,
-                     timeSeconds, requiredSpeed);
-
-            stepper->setSpeedInHz(static_cast<uint32_t>(requiredSpeed));
-        } else {
-            // Very short time or no distance - use max speed
-            stepper->setSpeedInHz(static_cast<uint32_t>(maxSpeed));
+            case StreamState::GAP_STOPPED:
+                // Fully stopped — waiting for new waypoints
+                if (hasActiveSegment) {
+                    state = StreamState::RUNNING;
+                    ESP_LOGI("Streaming",
+                             "Data resumed after gap, restarting motion");
+                    continue;
+                }
+                break;
         }
 
-        stepper->applySpeedAcceleration();
-        stepper->moveTo(static_cast<int32_t>(targetPosition), false);
+        vTaskDelay(pdMS_TO_TICKS(STREAM_TICK_MS));
+    }
 
-        vTaskDelay(1);
+    // Clean stop when exiting streaming mode
+    stepper->stopMove();
+
+    // Flush stale waypoints so they don't affect the next streaming session
+    if (streamQueue != nullptr) {
+        xQueueReset(streamQueue);
     }
 
     vTaskDelete(nullptr);
